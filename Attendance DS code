@@ -1,0 +1,132 @@
+# Robust demo for attendance app (handles varied Excel column names)
+import os
+import sqlite3
+import pandas as pd
+import matplotlib.pyplot as plt
+from pathlib import Path
+
+DATA_PATH = Path("/mnt/data/Data set attendance.xlsx")  # change if different
+DB_PATH = Path("/mnt/data/attendance_demo_fixed.db")
+
+# Helper to map common variations to normalized names
+def normalize_columns(df):
+    col_map = {}
+    lower_cols = {c.lower(): c for c in df.columns}
+    # map possible student id/name columns
+    if 'student_id' in lower_cols:
+        col_map[lower_cols['student_id']] = 'student_id'
+    elif 'id' in lower_cols:
+        col_map[lower_cols['id']] = 'student_id'
+    elif 'registerno' in lower_cols:
+        col_map[lower_cols['registerno']] = 'student_id'
+    elif 'roll' in lower_cols:
+        col_map[lower_cols['roll']] = 'student_id'
+
+    # name variants
+    if 'student_name' in lower_cols:
+        col_map[lower_cols['student_name']] = 'student_name'
+    elif 'name' in lower_cols:
+        col_map[lower_cols['name']] = 'student_name'
+    elif 'student' in lower_cols:
+        col_map[lower_cols['student']] = 'student_name'
+
+    # date variants
+    for cand in ['date','attendance_date','day','datetime','logged_at']:
+        if cand in lower_cols:
+            col_map[lower_cols[cand]] = 'date'
+            break
+
+    # status/present variants
+    for cand in ['status','attendance','present','presence']:
+        if cand in lower_cols:
+            col_map[lower_cols[cand]] = 'status'
+            break
+
+    # If essential columns still missing, try to infer from data patterns
+    # (e.g., third column looks like dates)
+    if 'date' not in col_map:
+        for c in df.columns:
+            try:
+                pd.to_datetime(df[c])
+                col_map[c] = 'date'
+                break
+            except Exception:
+                continue
+
+    # apply mapping
+    df = df.rename(columns=col_map)
+    # ensure required cols exist by creating defaults if necessary
+    if 'student_id' not in df.columns:
+        # create synthetic ids if missing
+        df['student_id'] = df.index.astype(str).map(lambda x: f"S{x.zfill(3)}")
+    if 'student_name' not in df.columns:
+        df['student_name'] = df['student_id']
+    if 'date' not in df.columns:
+        df['date'] = pd.to_datetime('today').date()
+    if 'status' not in df.columns:
+        # assume presence if no column
+        df['status'] = 'present'
+    return df[['student_id','student_name','date','status']]
+
+# Load dataset
+if DATA_PATH.exists():
+    df_raw = pd.read_excel(DATA_PATH)
+    print("Loaded raw columns:", list(df_raw.columns))
+    df_att = normalize_columns(df_raw)
+else:
+    # fallback sample dataset
+    df_att = pd.DataFrame({
+        "student_id": ["S001","S002","S003","S001"],
+        "student_name": ["Alice","Bob","Charlie","Alice"],
+        "date": ["2025-09-01","2025-09-01","2025-09-01","2025-09-02"],
+        "status": ["present","present","absent","present"]
+    })
+
+# normalize date to date object
+df_att['date'] = pd.to_datetime(df_att['date']).dt.date
+
+# Create DB and insert
+conn = sqlite3.connect(str(DB_PATH))
+cur = conn.cursor()
+cur.execute("""CREATE TABLE IF NOT EXISTS users (
+    id TEXT PRIMARY KEY,
+    name TEXT,
+    role TEXT DEFAULT 'student'
+)""")
+cur.execute("""CREATE TABLE IF NOT EXISTS attendance (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    student_id TEXT,
+    date TEXT,
+    status TEXT,
+    method TEXT
+)""")
+conn.commit()
+
+# Populate users
+for _, r in df_att[['student_id','student_name']].drop_duplicates().iterrows():
+    cur.execute("INSERT OR IGNORE INTO users (id, name) VALUES (?,?)", (r['student_id'], r['student_name']))
+conn.commit()
+
+# Populate attendance
+for _, r in df_att.iterrows():
+    cur.execute("INSERT INTO attendance (student_id, date, status, method) VALUES (?,?,?,?)",
+                (r['student_id'], str(r['date']), r['status'], 'face'))
+conn.commit()
+
+# Analytics
+att_db_df = pd.read_sql_query("SELECT * FROM attendance", conn)
+summary = att_db_df.groupby('student_id').apply(
+    lambda g: pd.Series({'days_present': (g.status=='present').sum(), 'total_days': len(g)})
+).reset_index()
+summary['attendance_pct'] = 100 * summary['days_present'] / summary['total_days']
+print(summary)
+
+# Plot (matplotlib)
+plt.figure(figsize=(7,3))
+plt.bar(summary['student_id'], summary['attendance_pct'])
+plt.ylim(0,100)
+plt.xlabel('Student ID'); plt.ylabel('Attendance %'); plt.title('Attendance % by Student')
+plt.tight_layout()
+plt.show()
+
+conn.close()
